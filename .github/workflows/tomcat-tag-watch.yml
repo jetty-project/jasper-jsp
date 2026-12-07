@@ -7,6 +7,11 @@ name: Tomcat tag watch
 # NOTE: schedule/workflow_dispatch only run from the repository default branch
 # (apache-11.0.x). This single workflow fans out to every line via the matrix
 # below by checking out each branch in its own job.
+#
+# While a bump PR is open, each subsequent run also checks whether the Tomcat
+# release has landed on Maven Central (tags are pushed before the artifacts are
+# staged), refreshes a "Maven Central" line in the PR body, and posts a one-time
+# comment the first time the artifacts appear there.
 
 on:
   schedule:
@@ -111,6 +116,29 @@ jobs:
           echo "Changed files:"
           git --no-pager diff --name-only
 
+      - name: Check Maven Central for ${{ steps.detect.outputs.latest }}
+        id: central
+        if: steps.detect.outputs.changed == 'true'
+        env:
+          LATEST: ${{ steps.detect.outputs.latest }}
+        run: |
+          set -euo pipefail
+          # tomcat-jasper stands in for the whole release: every org.apache.tomcat
+          # artifact for a version is staged to Maven Central together, so one HEAD
+          # request settles whether this version is available to build against.
+          path="org/apache/tomcat/tomcat-jasper/${LATEST}/tomcat-jasper-${LATEST}.pom"
+          url="https://repo.maven.apache.org/maven2/${path}"
+          link="https://central.sonatype.com/artifact/org.apache.tomcat/tomcat-jasper/${LATEST}"
+          code=$(curl -sS -o /dev/null -w '%{http_code}' -I "$url" || echo 000)
+          echo "Maven Central HEAD ${url} -> ${code}"
+          if [ "${code}" = "200" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+          echo "url=${url}" >> "$GITHUB_OUTPUT"
+          echo "link=${link}" >> "$GITHUB_OUTPUT"
+
       - name: Open / update pull request
         if: steps.detect.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
@@ -131,4 +159,38 @@ jobs:
             the project version to `${{ steps.detect.outputs.latest }}-SNAPSHOT` across all
             modules, targeting the `${{ matrix.branch }}` branch.
 
+            **Maven Central:** ${{ steps.central.outputs.present == 'true' && format('published -- [`org.apache.tomcat:tomcat-jasper:{0}`]({1})', steps.detect.outputs.latest, steps.central.outputs.link) || 'not yet published. The daily watch rechecks this and comments here once the artifacts land.' }}
+
             Opened automatically by the `Tomcat tag watch` workflow.
+
+      - name: Comment when first published to Maven Central
+        if: steps.detect.outputs.changed == 'true' && steps.central.outputs.present == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.TOMCAT_BUMP_TOKEN || github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_BRANCH: tomcat-update/${{ matrix.branch }}/${{ steps.detect.outputs.latest }}
+          BASE_BRANCH: ${{ matrix.branch }}
+          LATEST: ${{ steps.detect.outputs.latest }}
+          LINK: ${{ steps.central.outputs.link }}
+          MARKER: '<!-- tomcat-tag-watch:maven-central-published -->'
+        run: |
+          set -euo pipefail
+          # Find the open bump PR for this version; if none is open, nothing to do.
+          pr=$(gh pr list --repo "$REPO" --state open \
+                 --head "$HEAD_BRANCH" --base "$BASE_BRANCH" \
+                 --json number --jq '.[0].number // empty')
+          if [ -z "${pr}" ]; then
+            echo "No open PR for ${HEAD_BRANCH}; nothing to comment."
+            exit 0
+          fi
+          # Comment only on the first detection: the hidden marker makes this idempotent
+          # so the daily run does not re-post every day once the version is published.
+          if gh pr view "${pr}" --repo "$REPO" --json comments \
+               --jq '.comments[].body' | grep -qF "$MARKER"; then
+            echo "PR #${pr} already has the Maven Central comment; skipping."
+            exit 0
+          fi
+          body=$(printf '%s\n\n`org.apache.tomcat:tomcat-jasper:%s` now exists on Maven Central: %s\n' \
+                   "$MARKER" "$LATEST" "$LINK")
+          gh pr comment "${pr}" --repo "$REPO" --body "$body"
+          echo "Commented on PR #${pr}."
